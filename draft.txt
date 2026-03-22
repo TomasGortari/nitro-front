@@ -1,0 +1,2656 @@
+/Users/utente/poker/gto-trainer/server/api/situations.get.ts
+
+import { readItems } from '@directus/sdk'
+import { getDirectusServerClient } from '../../server/utils/directus'
+import type { Situations } from '../../app/types/directus'
+
+function toList(v: string | undefined): string[] | null {
+  if (!v) return null
+  const arr = v.split(',').map(s => s.trim()).filter(Boolean)
+  return arr.length ? arr : null
+}
+
+function toNumberList(v: string | undefined): number[] | null {
+  const arr = toList(v)
+  if (!arr) return null
+  const nums = arr.map(x => Number(x)).filter(n => Number.isFinite(n))
+  return nums.length ? nums : null
+}
+
+function toBool(v: string | undefined): boolean | null {
+  if (v == null) return null
+  const s = v.trim().toLowerCase()
+  if (['1', 'true', 'yes', 'y'].includes(s)) return true
+  if (['0', 'false', 'no', 'n'].includes(s)) return false
+  return null
+}
+
+export default defineEventHandler(async (event) => {
+  const directus = getDirectusServerClient()
+  const q = getQuery(event)
+
+  // ✅ Pagination
+  // Directus: limit = -1 => "all items"
+  const rawLimit = typeof q.limit === 'string' ? q.limit : undefined
+
+  const limit
+    = rawLimit === '-1'
+      ? -1
+      : typeof q.limit === 'string'
+        ? Math.max(1, Math.min(500, Number(q.limit)))
+        : 50
+
+  const page
+    = limit === -1
+      ? 1
+      : typeof q.page === 'string'
+        ? Math.max(1, Number(q.page))
+        : 1
+
+  const offset = limit === -1 ? 0 : (page - 1) * limit
+
+  const sort = typeof q.sort === 'string' ? q.sort : '-exploitability_cost'
+
+  const spot = typeof q.spot === 'string' ? toList(q.spot) : null
+  const hand = typeof q.hand === 'string' ? toList(q.hand) : null
+  const dominant_action = typeof q.dominant_action === 'string' ? toList(q.dominant_action) : null
+  const stack_depth = typeof q.stack_depth === 'string' ? toNumberList(q.stack_depth) : null
+  const is_mixed = typeof q.is_mixed === 'string' ? toBool(q.is_mixed) : null
+
+  const filter: any = {}
+  if (spot) filter.spot = { _in: spot }
+  if (hand) filter.hand = { _in: hand }
+  if (dominant_action) filter.dominant_action = { _in: dominant_action }
+  if (stack_depth) filter.stack_depth = { _in: stack_depth }
+  if (is_mixed !== null) filter.is_mixed = { _eq: is_mixed }
+
+  const items = await directus.request(
+    readItems('situations', {
+      filter,
+      sort: [sort],
+      limit,
+      offset,
+      fields: [
+        'id',
+        'spot',
+        'stack_depth',
+        'position',
+        'hand',
+        'board',
+        'available_actions',
+        'solver_strategy',
+        'solver_evs',
+        'dominant_action',
+        'is_mixed',
+        'ev_gap',
+        'ev_absolute',
+        'range_weight',
+        'exploitability_cost',
+        'source_title'
+      ]
+    })
+  )
+
+  return items as Situations[]
+})
+
+
+
+
+/Users/utente/poker/gto-trainer/server/utils/directus.ts
+
+import { createDirectus, rest, staticToken } from '@directus/sdk'
+
+export function getDirectusServerClient() {
+  const config = useRuntimeConfig()
+
+  const url = config.public.directusUrl
+  const token = config.directusToken
+
+  if (!url) {
+    throw createError({
+      statusCode: 500,
+      statusMessage: 'Missing DIRECTUS_URL (runtimeConfig.public.directusUrl)'
+    })
+  }
+
+  if (!token) {
+    throw createError({
+      statusCode: 500,
+      statusMessage: 'Missing DIRECTUS_TOKEN (runtimeConfig.directusToken)'
+    })
+  }
+
+  return createDirectus(url).with(staticToken(token)).with(rest())
+}
+
+
+
+/Users/utente/poker/gto-trainer/app/app.vue
+
+<template>
+  <UApp>
+    <NuxtPage />
+  </UApp>
+</template>
+
+
+
+/Users/utente/poker/gto-trainer/app/pages/index.vue
+
+
+<template>
+  <div class="p-6 space-y-4">
+    <h1 class="text-2xl font-bold">
+      GTO Trainer
+    </h1>
+
+    <div class="flex gap-2">
+      <UButton to="/training">
+        Training
+      </UButton>
+      <UButton
+        to="/trial"
+        variant="soft"
+      >
+        Trial
+      </UButton>
+    </div>
+  </div>
+</template>
+
+
+/Users/utente/poker/gto-trainer/app/pages/trial.vue
+
+
+<script setup lang="ts">
+import type { Situations } from '../types/directus'
+
+type TrialStatus = 'idle' | 'running' | 'paused' | 'failed' | 'completed'
+
+/**
+ * TRIAL GLOBAL HU V1
+ * - Charge toutes les situations existantes (limit=-1)
+ * - Shuffle avec seed random (sauvegardé)
+ * - 1 erreur => fail
+ * - Pause/reprise + chrono
+ * - Reprise stable car seed + cursor + elapsed sont persistés
+ */
+
+// --- State ---
+const router = useRouter()
+
+const status = ref<TrialStatus>('idle')
+const loading = ref(false)
+const errorMsg = ref<string | null>(null)
+
+const deck = ref<Situations[]>([])
+const cursor = ref(0)
+
+const revealed = ref(false)
+const lastChoice = ref<string | null>(null)
+const lastWasCorrect = ref<boolean | null>(null)
+const lastEvLoss = ref<number | null>(null)
+
+const failedAtId = ref<string | null>(null)
+
+// --- Timer ---
+const startedAt = ref<number | null>(null) // timestamp ms
+const elapsedMs = ref<number>(0) // cumul hors pause
+const tick = ref<number>(0)
+let intervalId: any = null
+let rafId: any = null
+
+// --- Seed (important) ---
+const seed = ref<number | null>(null)
+
+// --- Storage key (global trial) ---
+const storageKey = 'trial_v1_global_hu'
+
+// --- Helpers ---
+function computeBestActionByFreq(s: Situations) {
+  const strat = (s.solver_strategy ?? {}) as Record<string, number>
+  const entries = Object.entries(strat)
+  if (!entries.length) return { best: '', maxFreq: 0, secondFreq: 0 }
+
+  entries.sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0))
+  const best = entries[0]?.[0] ?? ''
+  const maxFreq = Number(entries[0]?.[1] ?? 0) || 0
+  const secondFreq = Number(entries[1]?.[1] ?? 0) || 0
+  return { best, maxFreq, secondFreq }
+}
+
+function computeBestEv(s: Situations) {
+  const evs = (s.solver_evs ?? {}) as Record<string, number>
+  const vals = Object.values(evs).map(n => Number(n)).filter(n => Number.isFinite(n))
+  if (!vals.length) return 0
+  return Math.max(...vals)
+}
+
+function getEvForAction(s: Situations, action: string) {
+  const evs = (s.solver_evs ?? {}) as Record<string, number>
+  const v = Number(evs[action])
+  return Number.isFinite(v) ? v : null
+}
+
+function isChoiceCorrectByFreq(s: Situations, action: string) {
+  const strat = (s.solver_strategy ?? {}) as Record<string, number>
+  const { maxFreq } = computeBestActionByFreq(s)
+  const f = Number(strat[action] ?? 0) || 0
+  // Trial: stricte-ish (tolérance 0.5%)
+  return f >= maxFreq - 0.005
+}
+
+function shuffleInPlace<T>(arr: T[], seedNum: number) {
+  function mulberry32(a: number) {
+    return function () {
+      let t = (a += 0x6D2B79F5)
+      t = Math.imul(t ^ (t >>> 15), t | 1)
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+  }
+  const rng = mulberry32(seedNum >>> 0)
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1))
+    ;[arr[i], arr[j]] = [arr[j], arr[i]]
+  }
+}
+
+function formatMs(ms: number) {
+  const total = Math.max(0, Math.floor(ms))
+  const sec = Math.floor(total / 1000)
+  const m = Math.floor(sec / 60)
+  const s = sec % 60
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+const current = computed(() => deck.value[cursor.value] ?? null)
+
+const actions = computed(() => {
+  const s = current.value
+  if (!s) return []
+  const a = (s.available_actions ?? []) as unknown as string[]
+  return Array.isArray(a) ? a : []
+})
+
+const displayElapsed = computed(() => {
+  if (status.value === 'running' && startedAt.value != null) {
+    return elapsedMs.value + (Date.now() - startedAt.value)
+  }
+  return elapsedMs.value
+})
+
+function startTickers() {
+  stopTickers()
+  intervalId = setInterval(() => (tick.value++), 250)
+  const loop = () => {
+    tick.value++
+    rafId = requestAnimationFrame(loop)
+  }
+  rafId = requestAnimationFrame(loop)
+}
+
+function stopTickers() {
+  if (intervalId) clearInterval(intervalId)
+  intervalId = null
+  if (rafId) cancelAnimationFrame(rafId)
+  rafId = null
+}
+
+// --- Persistence ---
+function saveState() {
+  const payload = {
+    status: status.value,
+    cursor: cursor.value,
+    elapsedMs: elapsedMs.value,
+    seed: seed.value,
+    failedAtId: failedAtId.value,
+    updatedAt: Date.now()
+  }
+  localStorage.setItem(storageKey, JSON.stringify(payload))
+}
+
+function loadSavedState() {
+  const raw = localStorage.getItem(storageKey)
+  if (!raw) return
+  try {
+    const saved = JSON.parse(raw)
+    if (saved?.status) status.value = saved.status
+    if (typeof saved.cursor === 'number') cursor.value = saved.cursor
+    if (typeof saved.elapsedMs === 'number') elapsedMs.value = saved.elapsedMs
+    if (typeof saved.seed === 'number') seed.value = saved.seed
+    if (typeof saved.failedAtId === 'string') failedAtId.value = saved.failedAtId
+  } catch {}
+}
+
+// --- Load deck (all situations) ---
+async function loadDeckAll() {
+  loading.value = true
+  errorMsg.value = null
+
+  try {
+    const res = await $fetch<Situations[]>('/api/situations', {
+      query: {
+        limit: '-1',
+        sort: '-exploitability_cost'
+      }
+    })
+
+    if (!Array.isArray(res) || res.length === 0) {
+      deck.value = []
+      cursor.value = 0
+      throw new Error('Aucune situation trouvée dans la base.')
+    }
+
+    deck.value = res
+    cursor.value = 0
+
+    // Restore progress
+    loadSavedState()
+    if (cursor.value >= deck.value.length) cursor.value = 0
+
+    // Si le précédent état était running, on repasse paused (safe)
+    if (status.value === 'running') status.value = 'paused'
+    startedAt.value = null
+    stopTickers()
+
+    // Important: si on a un seed sauvegardé, on doit reshuffle pareil
+    if (seed.value != null) {
+      const copy = [...deck.value]
+      shuffleInPlace(copy, seed.value)
+      deck.value = copy
+    }
+  } catch (e: any) {
+    errorMsg.value = e?.message ?? String(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+// --- Trial controls ---
+function startTrial() {
+  if (!deck.value.length) return
+
+  // Si pas de seed, nouveau run
+  if (seed.value == null) {
+    seed.value = Math.floor(Math.random() * 1_000_000_000)
+    const copy = [...deck.value]
+    shuffleInPlace(copy, seed.value)
+    deck.value = copy
+    cursor.value = 0
+    elapsedMs.value = 0
+    failedAtId.value = null
+  }
+
+  status.value = 'running'
+  revealed.value = false
+  lastChoice.value = null
+  lastWasCorrect.value = null
+  lastEvLoss.value = null
+
+  startedAt.value = Date.now()
+  startTickers()
+  saveState()
+}
+
+function pauseTrial() {
+  if (status.value !== 'running') return
+  if (startedAt.value != null) {
+    elapsedMs.value += Date.now() - startedAt.value
+  }
+  startedAt.value = null
+  status.value = 'paused'
+  stopTickers()
+  saveState()
+}
+
+function resumeTrial() {
+  if (status.value !== 'paused') return
+  status.value = 'running'
+  startedAt.value = Date.now()
+  startTickers()
+  saveState()
+}
+
+function newRun() {
+  pauseTrial()
+  status.value = 'idle'
+  cursor.value = 0
+  elapsedMs.value = 0
+  failedAtId.value = null
+  seed.value = Math.floor(Math.random() * 1_000_000_000)
+
+  revealed.value = false
+  lastChoice.value = null
+  lastWasCorrect.value = null
+  lastEvLoss.value = null
+
+  // Shuffle nouveau deck avec nouveau seed
+  if (deck.value.length) {
+    const copy = [...deck.value]
+    shuffleInPlace(copy, seed.value)
+    deck.value = copy
+  }
+
+  saveState()
+}
+
+function resetProgressKeepSeed() {
+  pauseTrial()
+  status.value = 'idle'
+  cursor.value = 0
+  elapsedMs.value = 0
+  failedAtId.value = null
+
+  revealed.value = false
+  lastChoice.value = null
+  lastWasCorrect.value = null
+  lastEvLoss.value = null
+
+  saveState()
+}
+
+function failTrial() {
+  pauseTrial()
+  status.value = 'failed'
+  failedAtId.value = current.value?.id ?? null
+  saveState()
+}
+
+function completeTrial() {
+  pauseTrial()
+  status.value = 'completed'
+  saveState()
+}
+
+function choose(action: string) {
+  if (status.value !== 'running') return
+  const s = current.value
+  if (!s) return
+
+  const ok = isChoiceCorrectByFreq(s, action)
+  const bestEv = computeBestEv(s)
+  const chosenEv = getEvForAction(s, action)
+  const evLoss = chosenEv === null ? null : bestEv - chosenEv
+
+  lastChoice.value = action
+  lastWasCorrect.value = ok
+  lastEvLoss.value = evLoss !== null ? Math.round(evLoss * 1e6) / 1e6 : null
+  revealed.value = true
+
+  if (!ok) {
+    failTrial()
+    return
+  }
+
+  // OK -> next
+  if (cursor.value >= deck.value.length - 1) {
+    completeTrial()
+    return
+  }
+
+  cursor.value++
+  revealed.value = false
+  lastChoice.value = null
+  lastWasCorrect.value = null
+  lastEvLoss.value = null
+
+  saveState()
+}
+
+function goHome() {
+  router.push('/')
+}
+
+onMounted(loadDeckAll)
+onBeforeUnmount(stopTickers)
+</script>
+
+<template>
+  <div class="p-6 space-y-4">
+    <div class="flex items-center justify-between">
+      <div class="space-y-1">
+        <h1 class="text-2xl font-bold">
+          Trial · Global HU V1
+        </h1>
+        <div class="text-xs opacity-70">
+          deck={{ deck.length }} · #{{ cursor + 1 }} · time={{ formatMs(displayElapsed) }}
+          <span v-if="seed !== null">· seed={{ seed }}</span>
+        </div>
+      </div>
+
+      <div class="flex gap-2">
+        <UButton
+          variant="ghost"
+          @click="goHome"
+        >
+          Home
+        </UButton>
+        <UButton
+          variant="soft"
+          @click="newRun"
+        >
+          New run
+        </UButton>
+        <UButton
+          variant="soft"
+          @click="resetProgressKeepSeed"
+        >
+          Reset progress
+        </UButton>
+      </div>
+    </div>
+
+    <UAlert
+      v-if="errorMsg"
+      color="red"
+      title="Erreur"
+      :description="errorMsg"
+    />
+
+    <UCard v-else-if="loading">
+      Chargement...
+    </UCard>
+
+    <template v-else>
+      <UCard v-if="!current">
+        Aucune situation.
+      </UCard>
+
+      <UCard
+        v-else
+        class="space-y-3"
+      >
+        <div class="flex items-center justify-between">
+          <div class="space-y-1">
+            <div class="font-semibold">
+              {{ current.spot }} · {{ current.stack_depth }}bb · {{ current.position }} · {{ current.hand }}
+            </div>
+            <div class="text-xs opacity-70">
+              status={{ status }} · #{{ cursor + 1 }} / {{ deck.length }} · time={{ formatMs(displayElapsed) }}
+            </div>
+          </div>
+
+          <UBadge
+            :color="status === 'running' ? 'green'
+              : status === 'paused' ? 'amber'
+                : status === 'failed' ? 'red'
+                  : status === 'completed' ? 'green'
+                    : 'gray'"
+          >
+            {{ status }}
+          </UBadge>
+        </div>
+
+        <div class="flex flex-wrap gap-2">
+          <UButton
+            v-if="status === 'idle'"
+            @click="startTrial"
+          >
+            Start
+          </UButton>
+          <UButton
+            v-else-if="status === 'paused'"
+            @click="resumeTrial"
+          >
+            Resume
+          </UButton>
+          <UButton
+            v-else-if="status === 'running'"
+            variant="soft"
+            @click="pauseTrial"
+          >
+            Pause
+          </UButton>
+        </div>
+
+        <div class="flex flex-wrap gap-2">
+          <UButton
+            v-for="a in actions"
+            :key="a"
+            :disabled="status !== 'running'"
+            @click="choose(a)"
+          >
+            {{ a }}
+          </UButton>
+        </div>
+
+        <div
+          v-if="status === 'failed'"
+          class="space-y-2"
+        >
+          <UAlert
+            color="red"
+            title="Trial failed"
+            :description="lastChoice ? `Ton choix: ${lastChoice}` : ''"
+          />
+          <div class="text-sm">
+            Action GTO (max freq): <b>{{ computeBestActionByFreq(current).best }}</b>
+            <span v-if="lastEvLoss !== null"> · EV loss: <b>{{ lastEvLoss }}</b></span>
+          </div>
+        </div>
+
+        <div
+          v-if="status === 'completed'"
+          class="space-y-2"
+        >
+          <UAlert
+            color="green"
+            title="Trial completed 🎉"
+            :description="`Temps: ${formatMs(displayElapsed)}`"
+          />
+        </div>
+      </UCard>
+    </template>
+  </div>
+</template>
+
+
+/Users/utente/poker/gto-trainer/app/pages/training/index.vue
+
+<script setup lang="ts">
+import type { Situations } from '../../types/directus'
+
+type MixedFilter = 'all' | 'mixed' | 'pure'
+
+const spot = ref('SB_Open')
+const stack_depth = ref('15')
+const hand = ref('') // ex: A9s (optionnel)
+const mixed = ref<MixedFilter>('all')
+const dominant_action = ref('') // ex: CALL (optionnel)
+const limit = ref(80)
+
+const query = computed(() => {
+  const q: Record<string, string> = {
+    limit: String(limit.value),
+    sort: '-exploitability_cost'
+  }
+
+  if (spot.value.trim()) q.spot = spot.value.trim()
+  if (stack_depth.value.trim()) q.stack_depth = stack_depth.value.trim()
+  if (hand.value.trim()) q.hand = hand.value.trim()
+  if (dominant_action.value.trim()) q.dominant_action = dominant_action.value.trim()
+
+  if (mixed.value === 'mixed') q.is_mixed = '1'
+  if (mixed.value === 'pure') q.is_mixed = '0'
+
+  return q
+})
+
+// fetch initial
+const { data, pending, error, refresh } = await useFetch<Situations[]>('/api/situations', {
+  query,
+  watch: false // refresh manuel avec bouton
+})
+
+// options V1 (hardcodées pour aller vite)
+const spotOptions = ['SB_Open', 'SB_Open_Call', 'SB_Open_R2', 'SB_Open_RAI']
+const stackOptions = ['5', '7', '9', '11', '13', '15']
+const mixedOptions = [
+  { label: 'All', value: 'all' },
+  { label: 'Mixed only', value: 'mixed' },
+  { label: 'Pure only', value: 'pure' }
+]
+const dominantOptions = ['', 'FOLD', 'CALL', 'RAISE_2', 'ALLIN']
+
+const playLink = computed(() => {
+  const q: Record<string, string> = {
+    spot: spot.value,
+    stack_depth: stack_depth.value,
+    limit: String(limit.value)
+  }
+  if (hand.value.trim()) q.hand = hand.value.trim()
+  if (dominant_action.value.trim()) q.dominant_action = dominant_action.value.trim()
+  q.mixed = mixed.value
+  const qs = new URLSearchParams(q).toString()
+  return `/training/play?${qs}`
+})
+</script>
+
+<template>
+  <div class="p-6 space-y-6">
+    <div class="flex items-center justify-between">
+      <h1 class="text-2xl font-bold">
+        Training
+      </h1>
+      <UButton
+        to="/"
+        variant="ghost"
+      >
+        Home
+      </UButton>
+    </div>
+
+    <!-- Filters -->
+    <UCard>
+      <div class="grid gap-4 md:grid-cols-5">
+        <UFormField label="Spot">
+          <USelectMenu
+            v-model="spot"
+            :items="spotOptions"
+          />
+        </UFormField>
+
+        <UFormField label="Stack (bb)">
+          <USelectMenu
+            v-model="stack_depth"
+            :items="stackOptions"
+          />
+        </UFormField>
+
+        <UFormField label="Hand">
+          <UInput
+            v-model="hand"
+            placeholder="A9s, KTo, 22..."
+          />
+        </UFormField>
+
+        <UFormField label="Mixed">
+          <USelectMenu
+            v-model="mixed"
+            :items="mixedOptions"
+            value-key="value"
+            label-key="label"
+          />
+        </UFormField>
+
+        <UFormField label="Dominant action">
+          <USelectMenu
+            v-model="dominant_action"
+            :items="dominantOptions"
+          />
+        </UFormField>
+      </div>
+
+      <div class="mt-4 flex items-center gap-3">
+        <UButton
+          :loading="pending"
+          @click="refresh"
+        >
+          Apply
+        </UButton>
+        <UButton
+          :to="playLink"
+          variant="solid"
+        >
+          Play
+        </UButton>
+        <UButton
+          variant="soft"
+          @click="hand=''; dominant_action=''; mixed='all'; refresh()"
+        >
+          Reset
+        </UButton>
+
+        <div class="ml-auto flex items-center gap-2">
+          <span class="text-sm opacity-70">Limit</span>
+          <UInput
+            v-model.number="limit"
+            type="number"
+            class="w-24"
+          />
+        </div>
+      </div>
+    </UCard>
+
+    <!-- Results -->
+    <UAlert
+      v-if="error"
+      color="error"
+      title="API error"
+      :description="String(error)"
+    />
+
+    <UCard v-else>
+      <div class="flex items-center justify-between mb-3">
+        <div class="text-sm opacity-70">
+          Results: {{ data?.length ?? 0 }}
+        </div>
+      </div>
+
+      <div
+        v-if="pending"
+        class="space-y-2"
+      >
+        <USkeleton class="h-10 w-full" />
+        <USkeleton class="h-10 w-full" />
+        <USkeleton class="h-10 w-full" />
+      </div>
+
+      <div
+        v-else
+        class="space-y-2"
+      >
+        <UCard
+          v-for="s in data"
+          :key="s.id"
+        >
+          <div class="flex items-center justify-between gap-4">
+            <div class="space-y-1">
+              <div class="font-semibold">
+                {{ s.spot }} · {{ s.stack_depth }}bb · {{ s.hand }}
+              </div>
+              <div class="text-xs opacity-70">
+                dom: {{ s.dominant_action }} ·
+                gap: {{ s.ev_gap }} ·
+                cost: {{ s.exploitability_cost }}
+              </div>
+            </div>
+
+            <UBadge :color="s.is_mixed ? 'amber' : 'green'">
+              {{ s.is_mixed ? 'MIX' : 'PURE' }}
+            </UBadge>
+          </div>
+        </UCard>
+      </div>
+    </UCard>
+  </div>
+</template>
+
+
+/Users/utente/poker/gto-trainer/app/pages/training/play.vue
+
+<script setup lang="ts">
+import { useRoute } from '#imports'
+import NitroTable from '../../components/nitro/NitroTable.vue'
+
+import type { Situations } from '../../types/directus'
+import type { ActionKey } from '../../domain/poker/action-keys'
+import { raiseKeyFromBb } from '../../domain/poker/action-keys'
+import { isCorrectStrict, type UserAnswer } from '../../domain/training/validate-nitro'
+import { minRaiseBb } from '../../domain/poker/nitro-slider'
+import { computePotTotalBb } from '../../domain/poker/nitro-presets'
+import { computeCallAmountBb } from '../../domain/poker/spot-math'
+
+definePageMeta({ ssr: false })
+
+function q1(v: unknown): string | undefined {
+  if (typeof v === 'string') return v
+  if (Array.isArray(v)) return typeof v[0] === 'string' ? v[0] : undefined
+  return undefined
+}
+
+// 1) Query -> Record<string,string> (propre pour useFetch)
+const route = useRoute()
+const query = computed<Record<string, string>>(() => {
+  const limit = q1(route.query.limit) ?? '1'
+  const spot = q1(route.query.spot)
+  const stack_depth = q1(route.query.stack_depth)
+  const hand = q1(route.query.hand)
+  const dominant_action = q1(route.query.dominant_action)
+  const mixed = q1(route.query.mixed)
+
+  const q: Record<string, string> = { limit }
+
+  if (spot) q.spot = spot
+  if (stack_depth) q.stack_depth = stack_depth
+  if (hand) q.hand = hand
+  if (dominant_action) q.dominant_action = dominant_action
+
+  // Ton API attend is_mixed (pas mixed)
+  if (mixed === 'mixed') q.is_mixed = '1'
+  if (mixed === 'pure') q.is_mixed = '0'
+  // mixed=all => rien
+
+  return q
+})
+
+// 2) Fetch
+const { data, pending, error } = await useFetch<Situations[]>('/api/situations', {
+  query,
+  watch: [query] // ✅ IMPORTANT : PAS true
+})
+
+// 3) Situation
+const situation = computed(() => data.value?.[0] ?? null)
+const available = computed<ActionKey[]>(() => (situation.value?.available_actions ?? []) as ActionKey[])
+
+// 4) UI state
+const raisePanelOpen = ref(false)
+const selectedRaiseBb = ref<number | null>(null)
+
+watchEffect(() => {
+  if (!available.value.length) {
+    selectedRaiseBb.value = null
+    return
+  }
+  selectedRaiseBb.value = minRaiseBb(available.value)
+})
+
+// 5) HUD helpers (V1)
+const potTotalBb = computed(() => (situation.value ? computePotTotalBb(situation.value.spot) : null))
+
+const callAmountBb = computed(() => {
+  if (!situation.value) return null
+  const pos = situation.value.position as 'SB' | 'BB'
+  return computeCallAmountBb({ spot: situation.value.spot, position: pos })
+})
+
+// 6) Stacks V1
+const stackDepth = computed(() => {
+  const fromQuery = Number(query.value.stack_depth ?? '')
+  const fromSit = Number(situation.value?.stack_depth ?? 0)
+  return Number.isFinite(fromQuery) && fromQuery > 0 ? fromQuery : (Number.isFinite(fromSit) ? fromSit : 0)
+})
+
+const heroName = 'dreambrother'
+const villainName = 'VILAIN'
+const heroStackBb = computed(() => stackDepth.value)
+const villainStackBb = computed(() => stackDepth.value)
+
+// 7) Submit
+function submit(user: UserAnswer) {
+  if (!situation.value) return
+  const ok = isCorrectStrict({
+    user,
+    dominantAction: situation.value.dominant_action as ActionKey
+  })
+  console.log('answer', user, 'ok?', ok)
+}
+
+function onRaise(key: `RAISE_${string}`) {
+  console.log({ type: 'RAISE', key })
+  submit({ type: 'RAISE', key })
+}
+
+function onAllIn() {
+  raisePanelOpen.value = false
+  submit({ type: 'ALLIN' })
+}
+</script>
+
+<template>
+  <div
+    v-if="pending"
+    class="p-6 text-white bg-black"
+  >
+    Loading...
+  </div>
+
+  <div
+    v-else-if="error"
+    class="p-6 text-red-500 bg-black"
+  >
+    Error loading situation: {{ String(error) }}
+  </div>
+
+  <div
+    v-else-if="!situation"
+    class="p-6 text-white bg-black"
+  >
+    No situation (check your filters / dataset)
+  </div>
+
+  <NitroTable
+    v-else
+    :situation-id="situation.id"
+    :spot="situation.spot"
+    :stack-depth="stackDepth"
+    :available="available"
+    :raise-panel-open="raisePanelOpen"
+    :selected-raise-bb="selectedRaiseBb"
+    :hero-name="heroName"
+    :hero-stack-bb="heroStackBb"
+    :hero-hand="situation.hand"
+    :villain-name="villainName"
+    :villain-stack-bb="villainStackBb"
+    :villain-has-cards="true"
+    :pot-total-bb="potTotalBb"
+    :call-amount-bb="callAmountBb"
+    :raise="onRaise"
+    @close-raise-panel="raisePanelOpen = false"
+    @toggle-raise-panel="raisePanelOpen = !raisePanelOpen"
+    @select-raise-bb="(bb) => (selectedRaiseBb = bb)"
+    @allin="onAllIn"
+    @fold="submit({ type: 'FOLD' })"
+    @call="submit({ type: 'CALL' })"
+    @check="submit({ type: 'CHECK' })"
+  />
+</template>
+
+
+
+/Users/utente/poker/gto-trainer/app/components/nitro/CardSprite.vue
+
+<script setup lang="ts">
+import type { Suit, Rank } from '../../domain/poker/hand-sprite'
+import { rankToWinaIndex } from '../../domain/poker/hand-sprite'
+
+const props = defineProps<{
+  rank: Rank
+  suit: Suit
+  scale?: number
+}>()
+
+const TILE_W = 103
+const TILE_H = 154
+const COL_LOGO = 1 // col 0 = logo, col 1..13 = ranks
+
+const rowIndex = computed(() => {
+  // clubs, hearts, spades, diamonds
+  if (props.suit === 'C') return 0
+  if (props.suit === 'H') return 1
+  if (props.suit === 'S') return 2
+  return 3
+})
+
+const colIndex = computed(() => COL_LOGO + rankToWinaIndex(props.rank))
+
+const bgX = computed(() => -(colIndex.value * TILE_W))
+const bgY = computed(() => -(rowIndex.value * TILE_H))
+
+const scale = computed(() => props.scale ?? 1)
+</script>
+
+<template>
+  <div
+    class="card"
+    :style="{
+      width: `${TILE_W}px`,
+      height: `${TILE_H}px`,
+      backgroundImage: 'url(/cards_display.png)',
+      backgroundRepeat: 'no-repeat',
+      backgroundPosition: `${bgX}px ${bgY}px`,
+      backgroundSize: `${TILE_W * 14}px ${TILE_H * 4}px`,
+      transform: `scale(${scale})`,
+      transformOrigin: 'top left'
+    }"
+  />
+</template>
+
+<style scoped>
+.card{
+  border-radius: 10px;
+  box-shadow: 0 10px 22px rgba(0,0,0,.35);
+}
+</style>
+
+
+/Users/utente/poker/gto-trainer/app/components/nitro/NitroQuickBets.vue
+
+
+<script setup lang="ts">
+import { formatBbFr } from '../../domain/poker/format'
+
+const props = defineProps<{
+  potTo: number | null
+  x3: number | null
+  x2_5: number | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'pick', bb: number): void
+}>()
+
+function pick(v: number | null) {
+  if (v == null) return
+  emit('pick', v)
+}
+</script>
+
+<template>
+  <div class="qb">
+    <button class="qb__btn" @click="pick(potTo)">
+      <div class="qb__bb">{{ potTo != null ? formatBbFr(potTo) : '—' }} BB</div>
+      <div class="qb__sub">POT</div>
+    </button>
+
+    <button class="qb__btn" @click="pick(x3)">
+      <div class="qb__bb">{{ x3 != null ? formatBbFr(x3) : '—' }} BB</div>
+      <div class="qb__sub">x3</div>
+    </button>
+
+    <button class="qb__btn" @click="pick(x2_5)">
+      <div class="qb__bb">{{ x2_5 != null ? formatBbFr(x2_5) : '—' }} BB</div>
+      <div class="qb__sub">x2.5</div>
+    </button>
+  </div>
+</template>
+
+<style scoped>
+.qb{
+  display:grid;
+  gap: 8px;
+}
+.qb__btn{
+  width: 170px;
+  text-align:left;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(25,25,25,.62);
+  border: 1px solid rgba(255,255,255,.10);
+  color:#fff;
+  box-shadow: 0 10px 22px rgba(0,0,0,.25);
+}
+.qb__bb{
+  font-weight: 900;
+  font-size: 16px;
+  line-height: 16px;
+}
+.qb__sub{
+  margin-top: 4px;
+  font-size: 11px;
+  opacity: .85;
+  letter-spacing: .2px;
+}
+</style>
+
+/Users/utente/poker/gto-trainer/app/components/nitro/NitroSeat.vue
+
+
+<script setup lang="ts">
+import CardSprite from './CardSprite.vue'
+import type { Suit, Rank } from '../../domain/poker/hand-sprite'
+import { parseHandCode, pickSuitsForHand } from '../../domain/poker/hand-sprite'
+
+const props = defineProps<{
+  name: string
+  stackBb: number
+  hand: string | null
+  showBack: boolean
+  situationId: string // pour suits deterministes
+}>()
+
+function fmt(bb: number): string {
+  const s = Number.isInteger(bb) ? String(bb) : bb.toFixed(1).replace('.', ',')
+  return `${s} BB`
+}
+
+const parsed = computed(() => (props.hand ? parseHandCode(props.hand) : null))
+
+const ranks = computed<[Rank, Rank] | null>(() => {
+  if (!parsed.value) return null
+  return [parsed.value.r1, parsed.value.r2]
+})
+
+const suits = computed<[Suit, Suit]>(() => {
+  if (!props.hand) return ['C', 'C']
+  return pickSuitsForHand(props.hand, props.situationId)
+})
+</script>
+
+<template>
+  <div class="seat">
+    <!-- Cards -->
+    <div class="cards">
+      <template v-if="showBack">
+        <img
+          class="back"
+          src="/card_verso.png"
+          alt=""
+        >
+        <img
+          class="back back--over"
+          src="/card_verso.png"
+          alt=""
+        >
+      </template>
+
+      <template v-else-if="ranks">
+        <div class="sprite">
+          <CardSprite
+            :rank="ranks[0]"
+            :suit="suits[0]"
+            :scale="0.33"
+          />
+        </div>
+        <div class="sprite sprite--over">
+          <CardSprite
+            :rank="ranks[1]"
+            :suit="suits[1]"
+            :scale="0.33"
+          />
+        </div>
+      </template>
+    </div>
+
+    <!-- Name + stack -->
+    <div class="plate">
+      <div class="name">
+        {{ name }}
+      </div>
+      <div class="stack">
+        {{ fmt(stackBb) }}
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.seat{ color:#fff; }
+
+.cards{
+  position: relative;
+  height: 56px;
+  margin-bottom: 6px;
+}
+
+.back{
+  width: 40px;
+  height: 56px;
+  border-radius: 8px;
+  box-shadow: 0 10px 22px rgba(0,0,0,.35);
+}
+.back--over{
+  position:absolute;
+  left: 18px;
+  top: 0;
+}
+
+.sprite{
+  position:absolute;
+  left:0;
+  top:0;
+}
+.sprite--over{
+  left: 18px;
+}
+
+.plate{
+  display:inline-block;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: rgba(0,0,0,.38);
+  border: 1px solid rgba(255,255,255,.12);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 10px 22px rgba(0,0,0,.28);
+  text-shadow: 0 2px 8px rgba(0,0,0,.65);
+}
+
+.name{
+  font-weight: 800;
+  font-size: 14px;
+  line-height: 14px;
+}
+
+.stack{
+  margin-top: 4px;
+  font-weight: 900;
+  font-size: 18px;
+  line-height: 18px;
+  color: #ffcc4d;
+}
+</style>
+
+/Users/utente/poker/gto-trainer/app/components/nitro/NitroTable.vue
+
+
+<script setup lang="ts">
+import NitroActionBar from '../poker/NitroActionBar.vue'
+import NitroRaisePanel from '../poker/NitroRaisePanel.vue'
+import type { ActionKey } from '../../domain/poker/action-keys'
+import { formatBbFr } from '../../domain/poker/format'
+
+const props = defineProps<{
+  situationId: string
+
+  spot: 'SB_Open' | 'SB_Open_Call' | 'SB_Open_R2' | 'SB_Open_RAI'
+  stackDepth: number
+  available: ActionKey[]
+
+  raisePanelOpen: boolean
+  selectedRaiseBb: number | null
+  raise: (key: `RAISE_${string}`) => void
+  heroName: string
+  heroStackBb: number
+  heroHand: string // ex: "A5s", "KTo", "22"
+
+  villainName: string
+  villainStackBb: number
+  villainHasCards: boolean
+
+  potTotalBb: number | null
+  callAmountBb: number | null
+}>()
+const dealer = computed(() => props.spot === 'SB_Open' ? ({ top: 70, left: 40 }) : ({ top: 35, left: 60 }))
+const heroBBValue = computed(() => props.spot === 'SB_Open' ? 0.5 : 1)
+const checkVilainBetValue = (spot: 'SB_Open' | 'SB_Open_Call' | 'SB_Open_R2' | 'SB_Open_RAI') => {
+  switch (spot) {
+    case 'SB_Open' :
+    case 'SB_Open_Call':
+      return 1
+    case 'SB_Open_R2':
+      return 2
+    case 'SB_Open_RAI':
+      return props.stackDepth
+  }
+}
+const vilainBetValue = computed(() => props.spot === 'SB_Open' ? 1 : checkVilainBetValue(props.spot))
+const emit = defineEmits<{
+  (e: 'closeRaisePanel'): void
+  (e: 'toggleRaisePanel'): void
+  (e: 'selectRaiseBb', bb: number): void
+  (e: 'allin'): void
+
+  (e: 'fold'): void
+  (e: 'call'): void
+  (e: 'check'): void
+  (e: 'raise'): void
+}>()
+console.log('POT: ', props.potTotalBb)
+/**
+ * Cartes via sprite (cards_display.png)
+ * Layout attendu (d'après ton image):
+ * - 4 lignes: clubs, hearts, spades, diamonds
+ * - colonnes: 10 9 8 7 6 5 4 3 2 A K Q J (13 colonnes)
+ */
+type Suit = 'c' | 'h' | 's' | 'd'
+type Rank = 'A' | 'K' | 'Q' | 'J' | 'T' | '9' | '8' | '7' | '6' | '5' | '4' | '3' | '2'
+
+function hashStringToInt(s: string): number {
+  // petit hash déterministe
+  let h = 2166136261
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 16777619)
+  }
+  return h >>> 0
+}
+function pick<T>(arr: T[], seed: number): T {
+  return arr[seed % arr.length]
+}
+
+function parseHand(hand: string): { r1: Rank, r2: Rank, suited: boolean, off: boolean, pair: boolean } | null {
+  // ex: A5s, KTo, 22
+  const h = (hand || '').trim()
+  if (!h) return null
+  if (h.length === 2) {
+    // pair "22"
+    const r = h[0] as Rank
+    return { r1: r, r2: r, suited: false, off: false, pair: true }
+  }
+  if (h.length === 3) {
+    const r1 = h[0] as Rank
+    const r2 = h[1] as Rank
+    const t = h[2]
+    if (t !== 's' && t !== 'o') return null
+    return { r1, r2, suited: t === 's', off: t === 'o', pair: r1 === r2 }
+  }
+  return null
+}
+
+const suits: Suit[] = ['c', 'h', 's', 'd']
+
+function pickSuitsForHand(hand: string, seedBase: number): { s1: Suit, s2: Suit } {
+  const p = parseHand(hand)
+  const seed = seedBase
+
+  // fallback
+  if (!p) {
+    const s1 = pick(suits, seed)
+    const s2 = pick(suits, seed + 1)
+    return { s1, s2 }
+  }
+
+  if (p.pair) {
+    // deux suits différents
+    const s1 = pick(suits, seed)
+    const rest = suits.filter(x => x !== s1)
+    const s2 = pick(rest, seed + 7)
+    return { s1, s2 }
+  }
+
+  if (p.suited) {
+    const s = pick(suits, seed)
+    return { s1: s, s2: s }
+  }
+
+  // offsuit: suits différents
+  const s1 = pick(suits, seed)
+  const rest = suits.filter(x => x !== s1)
+  const s2 = pick(rest, seed + 7)
+  return { s1, s2 }
+}
+
+function rankColIndex(r: Rank): number {
+  // colonnes dans ton sprite: 10 9 8 7 6 5 4 3 2 A K Q J
+  const cols: Rank[] = ['T', '9', '8', '7', '6', '5', '4', '3', '2', 'A', 'K', 'Q', 'J']
+  return Math.max(0, cols.indexOf(r)) + 1
+}
+function suitRowIndex(s: Suit): number {
+  // rows: clubs, hearts, spades, diamonds
+  if (s === 'c') return 0
+  if (s === 'h') return 1
+  if (s === 's') return 2
+  return 3
+}
+
+const heroCards = computed(() => {
+  const p = parseHand(props.heroHand)
+  if (!p) return null
+  const seed = hashStringToInt(`${props.situationId}:${props.heroHand}`)
+  const { s1, s2 } = pickSuitsForHand(props.heroHand, seed)
+  return {
+    c1: { r: p.r1, s: s1 },
+    c2: { r: p.r2, s: s2 }
+  }
+})
+
+const showCheckMiddle = computed(() => props.available.includes('CHECK'))
+const topStackLabel = computed(() => `${formatBbFr(props.stackDepth)} BB`)
+const potTotal = computed(() => vilainBetValue.value + heroBBValue.value)
+</script>
+
+<template>
+  <div class="nitro-root">
+    <!-- BG -->
+    <img
+      class="nitro-bg"
+      src="/nitro-bg.jpg"
+      alt=""
+    >
+    <img
+      class="nitro-tapis"
+      src="/tapis.png"
+      alt=""
+    >
+    <img
+      class="nitro-contour"
+      src="/contour.png"
+      alt=""
+    >
+
+    <!-- TOP HUD -->
+    <div class="nitro-top flex justify-between">
+      <div class="nitro-pill">
+        {{ topStackLabel }}
+      </div>
+
+      <div class="nitro-top-right">
+        <div class="nitro-top-right__spot">
+          {{ spot }}
+        </div>
+      </div>
+    </div>
+
+    <!-- v-if="potTotalBb != null" -->
+    <!-- POT / CENTER INFO -->
+    <div class="nitro-center">
+      <div
+        class="nitro-pot"
+      >
+        <div class="nitro-pot__label">
+          Pot total
+        </div>
+        <div class="nitro-pot__value">
+          {{ potTotal }} BB
+        </div>
+      </div>
+    </div>
+
+    <!-- VILLAIN SEAT (droite comme tes screens) -->
+    <div class="seat seat--villain flex w-35 flex-col items-center justify-center">
+      <div
+        v-if="villainHasCards"
+        class="cards cards--villain max-h-[50px]  overflow-hidden   flex  pl-[15%] "
+      >
+        <img
+          class="card-back object-contain  "
+          src="/card_verso.png"
+          alt=""
+        >
+        <img
+          class="card-back ml-[-30%] object-contain  "
+          src="/card_verso.png"
+          alt=""
+        >
+      </div>
+
+      <div class="tag bg-linear-to-r from-transparent  from-3% via-black to-97% to-transparent flex flex-col justify-center mt-[-20px] w-full items-center gap-0 ">
+        <div class="tag__name">
+          {{ villainName }}
+        </div>
+        <div
+          v-if="villainStackBb - vilainBetValue > 0"
+          class="tag__stack mt-[-6px]"
+        >
+          {{ formatBbFr(villainStackBb - vilainBetValue) }} BB
+        </div>
+        <div
+          v-if="villainStackBb - vilainBetValue === 0"
+          class=" !text-red-500 tag__stack mt-[-6px]"
+        >
+          ALL IN
+        </div>
+      </div>
+    </div>
+    <p
+      class="absolute shadow-xl  drop-shadow-[0_3px_3px_rgba(0,0,0,0.8)] text-lg font-bold text-[#f2C14F] z-20 not-last: -translate-x-1/2 -translate-y-1/2 z-[14] w-[22px] h-[22px]"
+      :style="{
+
+        top: `41%`,
+        left: `67%`
+      }"
+    >
+      {{ Intl.NumberFormat('fr-FR').format(vilainBetValue) }}
+    </p>
+
+    <!-- DEALER -->
+    <div
+      class="absolute -translate-x-1/2 -translate-y-1/2 z-[14] w-[22px] h-[22px]"
+      :style="{
+        top: `${dealer.top}%`,
+        left: `${dealer.left}%`
+      }"
+    >
+      <img
+        class="dealer__chip"
+        src="/dealer.png"
+        alt=""
+      >
+      <div class="dealer__label">
+        D
+      </div>
+    </div>
+    <p
+      class="absolute  text-lg font-bold text-[#f2C14F] z-20 not-last: -translate-x-1/2 -translate-y-1/2 z-[14] w-[22px] h-[22px]"
+      :style="{
+
+        top: `69%`,
+        left: `47%`
+      }"
+    >
+      {{ Intl.NumberFormat('fr-FR').format(heroBBValue) }}
+    </p>
+    <!-- HERO SEAT (bas-gauche) -->
+    <div class="seat seat--hero relative flex w-35 flex-col items-center justify-center">
+      <div class="cards   cards--hero max-h-1/2">
+        <!-- Cartes hero via sprite -->
+        <div
+          v-if="heroCards"
+          class="sprite-row relative ml-6 mb-4 "
+        >
+          <div class="h-15 mb-5 z-0 right-6 overflow-hidden absolute">
+            <div
+              class="card-sprite "
+              :style="{
+                '--col': rankColIndex(heroCards.c1.r),
+                '--row': suitRowIndex(heroCards.c1.s)
+              }"
+            />
+          </div>
+          <div class="h-15 overflow-hidden relative">
+            <div
+              class="card-sprite  "
+              :style="{
+                '--col': rankColIndex(heroCards.c2.r),
+                '--row': suitRowIndex(heroCards.c2.s)
+              }"
+            />
+          </div>
+        </div>
+      </div>
+      <div class="bg-linear-to-r from-transparent relative z-20  from-3% via-white/50 to-97% to-transparent flex flex-col justify-center mt-[-20px] w-full items-center gap-0">
+        <div class="hero-name shadow-2xl text-shadow-[100_100px_100px_rgb(0_0_0_/1)]  ">
+          {{ heroName }}
+        </div>
+        <div class="hero-stack mt-[-6px] text-shadow-2xl   ">
+          {{ formatBbFr(heroStackBb - heroBBValue) }} BB
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT PANEL (raise presets + slider) -->
+    <NitroRaisePanel
+      :open="raisePanelOpen"
+      :spot="spot"
+      :available="available"
+      :stack-depth="stackDepth"
+      :selected-raise-bb="selectedRaiseBb"
+      :raise="raise"
+      @close="emit('closeRaisePanel')"
+      @select-raise-bb="(bb) => raise(`RAISE_${bb}`)"
+      @allin="emit('allin')"
+    />
+
+    <!-- BOTTOM BAR -->
+    <NitroActionBar
+      :available="available"
+      :selected-raise-bb="vilainBetValue === 1 ? 2 : vilainBetValue + (vilainBetValue - heroBBValue)"
+      :call-amount-bb="vilainBetValue - heroBBValue"
+      :is-shoving="villainStackBb - vilainBetValue === 0"
+      :pot="potTotal"
+      :hero-bet="heroBBValue"
+      :stack-depth="stackDepth"
+      :raise="raise"
+      @fold="emit('fold')"
+      @call="emit('call')"
+      @check="emit('check')"
+      @allin="emit('allin')"
+      @toggle-raise-panel="emit('toggleRaisePanel')"
+    />
+
+    <!-- Un petit “hint” discret pour check middle (optionnel) -->
+    <div
+      v-if="showCheckMiddle"
+      class="hint-check"
+    >
+      CHECK spot
+    </div>
+  </div>
+</template>
+
+<style scoped>
+/* =========================
+   THEME (variables)
+   ========================= */
+.nitro-root{
+  --nitro-bar-bg: rgba(0,0,0,.55);
+  --nitro-btn-text: #fff;
+  --nitro-btn-muted: rgba(255,255,255,.65);
+  --nitro-shadow: 0 10px 18px rgba(0,0,0,.35);
+
+  --nitro-fold-bg: #b51212;
+  --nitro-main-bg: #b51212;
+  --nitro-raise-bg: #b51212;
+
+  --nitro-panel-bg: rgba(20,20,22,.78);
+  --nitro-card-bg: rgba(30,30,34,.92);
+  --nitro-card-border: rgba(255,255,255,.10);
+
+  position:relative;
+  width:100%;
+  height:100dvh;
+  overflow:hidden;
+  background:#000;
+}
+
+/* =========================
+   LAYERS
+   ========================= */
+.nitro-bg{
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  object-fit:cover;
+  transform: scale(1.08);
+  filter: saturate(1.05) contrast(1.02);
+  z-index:0;
+}
+.nitro-tapis{
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  object-fit:contain;
+  z-index:1;
+  pointer-events:none;
+}
+.nitro-contour{
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  object-fit:contain;
+  z-index:2;
+  pointer-events:none;
+}
+
+/* =========================
+   TOP HUD
+   ========================= */
+.nitro-top{
+  position:absolute;
+  left:12px;
+  right:12px;
+  top:12px;
+  z-index:10;
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+.nitro-pill{
+  height:26px;
+  padding:0 10px;
+  border-radius:12px;
+  background: rgba(0,0,0,.45);
+  color:#fff;
+  font-weight:800;
+  font-size:12px;
+  display:flex;
+  align-items:center;
+  letter-spacing:.3px;
+}
+.nitro-top-plus{
+  margin-left:auto;
+  width:54px;
+  height:34px;
+  border-radius:18px;
+  border:1px solid rgba(255,255,255,.10);
+  background: rgba(0,0,0,.35);
+  color:#fff;
+  font-size:22px;
+  font-weight:900;
+  box-shadow: var(--nitro-shadow);
+}
+.nitro-top-right{
+  margin-left:8px;
+  display:flex;
+  align-items:center;
+}
+.nitro-top-right__spot{
+  color: rgba(255,255,255,.75);
+  font-weight:800;
+  font-size:12px;
+  text-shadow: 0 2px 10px rgba(0,0,0,.35);
+}
+
+/* =========================
+   CENTER POT
+   ========================= */
+.nitro-center{
+  position:absolute;
+  left:0;
+  right:0;
+  top:45%;
+  z-index:8;
+  z-index: 1000;
+  display:flex;
+  justify-content:center;
+}
+.nitro-pot{
+  text-align:center;
+  color:#fff;
+  text-shadow: 0 2px 14px rgba(0,0,0,.55);
+}
+.nitro-pot__label{
+  font-weight:800;
+  font-size:16px;
+  opacity:.95;
+}
+.nitro-pot__value{
+  font-weight:900;
+  font-size:20px;
+  letter-spacing:.5px;
+}
+
+/* =========================
+   SEATS
+   ========================= */
+.seat{
+  position:absolute;
+  z-index:12;
+  color:#fff;
+  text-shadow: 0 2px 10px rgba(0,0,0,.55);
+}
+
+/* villain: droite milieu-haut comme screenshot */
+.seat--villain{
+  right:22px;
+  top:28%;
+  display:flex;
+  align-items:flex-end;
+  gap:10px;
+
+}
+
+/* hero: bas-gauche */
+.seat--hero{
+  left:22px;
+  bottom:110px; /* laisse la place à la barre d'actions */
+}
+
+/* =========================
+   CARDS
+   ========================= */
+.cards{
+position: 'relative';
+  align-items:center;
+}
+.sprite-row{
+  display:flex;
+  gap:0px;
+
+}
+.card-sprite{
+  width:60px;
+  height:100px;
+
+  border-radius:6px;
+  box-shadow: 0 8px 12px rgba(0,0,0,.35);
+  background-image: url('/cards_display.png');
+  /* background-repeat: no-repeat; */
+  /* object-position: 0px 0px; */
+  /* IMPORTANT: adapte si ton sprite est en 13 colonnes x 4 lignes */
+  /* On fait un “cover” logique via background-size */
+  background-size: 1400% 400%;
+
+/* col=0..12, row=0..3 */
+background-position:
+  calc(var(--col) * (100% / 13))
+  calc(var(--row) * (100% / 3));
+}
+
+/* villain backs */
+
+.card-back{
+  width:52px;
+  height:80px;
+  object-position: 0px 15px;
+  border-radius:6px;
+  box-shadow: 0 8px 12px rgba(0,0,0,.35);
+}
+
+/* =========================
+   NAME / STACK
+   ========================= */
+.tag{
+  /* background: rgba(0,0,0,.50); */
+  /* border:0px solid rgba(255,255,255,.10); */
+  padding:0px 2px;
+  border-radius:10px;
+}
+.tag__name{
+  font-weight:700;
+  font-size:14px;
+
+}
+.tag__stack{
+
+  font-weight:900;
+  font-size:18px;
+  color: #f2c14f; /* jaune-ish stack */
+  letter-spacing:.2px;
+}
+
+.hero-name{
+  font-weight:700;
+  font-size:16px;
+}
+.hero-stack{
+  font-weight:900;
+  font-size:18px;
+  color: #f2c14f;
+
+}
+
+/* =========================
+   DEALER
+   ========================= */
+.dealer{
+  position:absolute;
+
+  transform: translate(-50%, -50%);
+  z-index:14;
+  width:22px;
+  height:22px;
+}
+.dealer__chip{
+  width:22px;
+  height:22px;
+  display:block;
+}
+.dealer__label{
+  position:absolute;
+  inset:0;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  font-weight:900;
+  font-size:11px;
+  color:#111;
+}
+
+/* =========================
+   small hint
+   ========================= */
+.hint-check{
+  position:absolute;
+  left:50%;
+  bottom:92px;
+  transform:translateX(-50%);
+  z-index:10;
+  font-size:12px;
+  font-weight:800;
+  opacity:.45;
+  color:#fff;
+}
+</style>
+
+
+
+/Users/utente/poker/gto-trainer/app/components/nitro/NitroTopBar.vue
+
+
+<script setup lang="ts">
+const props = defineProps<{
+  spot: string
+  stackDepth: number
+  potTotalBb: number | null
+}>()
+
+function formatBb(bb: number): string {
+  const s = Number.isInteger(bb) ? String(bb) : bb.toFixed(1).replace('.', ',')
+  return `${s} BB`
+}
+</script>
+
+<template>
+  <div class="topbar">
+    <div class="topbar__left">
+      <div class="pill">x2</div>
+      <div class="pill">{{ stackDepth }} BB</div>
+    </div>
+
+    <div class="topbar__center">
+      <div class="plus">+</div>
+    </div>
+
+    <div class="topbar__right">
+      <div class="small">{{ spot }}</div>
+      <div class="small" v-if="potTotalBb != null">Pot total {{ formatBb(potTotalBb) }}</div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.topbar{
+  position:absolute;
+  left:0; right:0; top:0;
+  z-index: 20;
+  height: 64px;
+  display:grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  align-items:center;
+  padding: 10px 10px;
+  color:#fff;
+  pointer-events:none;
+}
+.topbar__left{
+  display:flex;
+  gap: 8px;
+}
+.pill{
+  pointer-events:none;
+  background: rgba(0,0,0,.55);
+  border: 1px solid rgba(255,255,255,.15);
+  padding: 4px 8px;
+  border-radius: 8px;
+  font-weight: 900;
+  font-size: 12px;
+}
+.topbar__center{
+  display:grid;
+  place-items:center;
+}
+.plus{
+  width: 52px;
+  height: 32px;
+  border-radius: 14px;
+  background: rgba(0,0,0,.45);
+  border: 1px solid rgba(255,255,255,.18);
+  display:grid;
+  place-items:center;
+  font-size: 22px;
+  font-weight: 900;
+}
+.topbar__right{
+  justify-self:end;
+  text-align:right;
+  opacity:.95;
+}
+.small{
+  font-size: 11px;
+  font-weight: 700;
+  text-shadow: 0 2px 6px rgba(0,0,0,.55);
+}
+</style>
+
+
+/Users/utente/poker/gto-trainer/app/components/poker/NitroActionBar.vue
+
+<script setup lang="ts">
+import type { ActionKey } from '../../domain/poker/action-keys'
+import { formatBbFr } from '../../domain/poker/format'
+import { isRaiseKey, raiseToBbFromKey } from '../../domain/poker/action-keys'
+
+const props = defineProps<{
+  available: ActionKey[]
+  selectedRaiseBb: number
+  callAmountBb: number
+  isShoving: boolean
+  pot: number
+  heroBet: number
+  stackDepth: number
+  raise: (key: `RAISE_${string}`) => void
+}>()
+const minSlider = ref(props.heroBet + props.callAmountBb)
+const sliderValueExtra = ref(0)
+const allInBetSelected = ref(false)
+watch(
+  () => sliderValueExtra,
+  () => {
+    allInBetSelected.value = false
+  }, { deep: true }
+)
+const emit = defineEmits<{
+  (e: 'fold'): void
+  (e: 'call'): void
+  (e: 'check'): void
+  (e: 'raise'): void
+  (e: 'allin'): void
+  (e: 'toggleRaisePanel'): void
+}>()
+</script>
+
+<template>
+  <div class="nitro-bar nitro-safe-bottom relative">
+    <div class="flex flex-col absolute  z-20 bottom-14 right-40">
+      <UButton
+        color="neutral"
+        label="+"
+        size="xs"
+        class="text-2xl px-2"
+        block
+        @click="sliderValueExtra = sliderValueExtra + (heroBet + callAmountBb + sliderValueExtra < stackDepth ? 0.5 : 0)"
+      />
+      <USlider
+        color="neutral"
+        orientation="vertical"
+        :model-value="heroBet + callAmountBb + sliderValueExtra"
+        :min="minSlider"
+        :max="stackDepth"
+        class="h-30  "
+      />
+      <UButton
+        color="neutral"
+        label="-"
+        size="xs"
+        class="text-2xl px-2"
+        block
+        @click="sliderValueExtra = sliderValueExtra - (sliderValueExtra > 0 ? 0.5 : 0)"
+      />
+    </div>
+    <button
+      class="nitro-btn nitro-btn--fold"
+
+      @click="emit('fold')"
+    >
+      FOLD
+    </button>
+
+    <button
+      v-if="callAmountBb === 0"
+      class="nitro-btn nitro-btn--main"
+      @click="emit('check')"
+    >
+      CHECK
+    </button>
+
+    <button
+      v-else
+      class="nitro-btn nitro-btn--main"
+
+      @click="emit('call')"
+    >
+      <div class="nitro-btn__top">
+        <span>{{ formatBbFr(callAmountBb) }} BB</span>
+      </div>
+      <div class="nitro-btn__bottom">
+        CALL
+      </div>
+    </button>
+    <div
+      v-if="!isShoving"
+      class="absolute bottom-[42px]  flex flex-col w-1/3 right-0 "
+    >
+      <button
+        class="nitro-btn bg-black/80 nitro-btn--raisedark"
+        @click="allInBetSelected = true"
+      >
+        <div class="nitro-btn__top l">
+          ALL-IN
+        </div>
+      </button>
+      <button
+        class="nitro-btn bg-black/80 nitro-btn--raisedark"
+        @click="raise(`RAISE_${((heroBet + callAmountBb) * 3) > pot ? (heroBet + callAmountBb) * 3 : pot}`)"
+      >
+        <div class="nitro-btn__top">
+          <span v-if="selectedRaiseBb != null">{{ ((heroBet + callAmountBb) * 3) > pot ? (heroBet + callAmountBb) * 3 : formatBbFr(pot) }} BB</span>
+        </div>
+        <div class="nitro-btn__bottom">
+          POT
+        </div>
+      </button>
+      <button
+        class="nitro-btn bg-black/80 nitro-btn--raisedark"
+        @click="raise(`RAISE_${(heroBet + callAmountBb) * 3}`)"
+      >
+        <div class="nitro-btn__top">
+          <span v-if="selectedRaiseBb != null">{{ formatBbFr((heroBet + callAmountBb) * 3) }} BB</span>
+        </div>
+        <div class="nitro-btn__bottom">
+          X3
+        </div>
+      </button>
+      <button
+        class="nitro-btn bg-black/80  nitro-btn--raisedark"
+        @click="raise(`RAISE_${(heroBet + callAmountBb) * 2.5}`)"
+        @click.right.prevent="emit('toggleRaisePanel')"
+      >
+        <div class="nitro-btn__top">
+          <span v-if="selectedRaiseBb != null">{{ formatBbFr((heroBet + callAmountBb) * 2.5) }} BB</span>
+        </div>
+        <div class="nitro-btn__bottom">
+          X2.5
+        </div>
+      </button>
+    </div>
+    <button
+      v-if="!isShoving && !allInBetSelected"
+
+      class="nitro-btn nitro-btn--raise"
+      @click="raise(`RAISE_${heroBet + callAmountBb}`)"
+      @click.right.prevent="emit('toggleRaisePanel')"
+    >
+      <div class="nitro-btn__top">
+        <span v-if="selectedRaiseBb != null">{{ formatBbFr(heroBet + callAmountBb + sliderValueExtra) }} BB</span>
+      </div>
+      <div class="nitro-btn__bottom">
+        RAISE TO
+      </div>
+    </button>
+    <button
+      v-if="allInBetSelected"
+      class="nitro-btn nitro-btn--raise"
+      @click="emit('allin')"
+    >
+      <div class="nitro-btn__top">
+        ALL IN
+      </div>
+    </button>
+  </div>
+</template>
+
+<style scoped>
+.nitro-bar{
+  position:absolute; left:0; right:0; bottom:0;
+  z-index:25;
+  background: var(--nitro-bar-bg);
+  display:grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  border-top: 1px solid rgba(255,255,255,.08);
+  max-height: 42px;
+}
+.nitro-btn{
+  border:2px;
+  padding-top: 1px;
+  padding-bottom: 1px;
+  border-radius:4px;
+  color: var(--nitro-btn-text);
+  height: 40px;
+  display:grid;
+  align-content:center;
+  justify-items:center;
+  gap: 2px;
+  box-shadow: var(--nitro-shadow);
+  font-weight: 800;
+}
+.nitro-btn:disabled{ opacity:.45; }
+.nitro-btn__top{ font-size: 15px; line-height: 12px; }
+.nitro-btn__bottom{ font-size: 9px; opacity:.95; letter-spacing:0.1px; }
+
+.nitro-btn--fold{ background: var(--nitro-fold-bg); font-size: 15px; }
+.nitro-btn--main{ background: var(--nitro-main-bg); font-size: 15px;}
+.nitro-btn--raise{ background: var(--nitro-raise-bg); font-size: 15px; }
+.nitro-btn--raisedark{ background: '!black'; font-size: 15px; }
+</style>
+
+
+
+/Users/utente/poker/gto-trainer/app/components/poker/NitroRaisePanel.vue
+
+
+<script setup lang="ts">
+import type { ActionKey } from '../../domain/poker/action-keys'
+import { formatBbFr } from '../../domain/poker/format'
+import { computeNitroPresetsBb } from '../../domain/poker/nitro-presets'
+import { buildSliderValues } from '../../domain/poker/nitro-slider'
+import { isRaiseKey, raiseToBbFromKey } from '../../domain/poker/action-keys'
+
+const props = defineProps<{
+  open: boolean
+  spot: string
+  available: ActionKey[]
+  stackDepth: number
+  selectedRaiseBb: number | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'selectRaiseBb', bb: number): void
+  (e: 'allin'): void
+}>()
+
+const hasAllIn = computed(() => props.available.includes('ALLIN'))
+
+const slider = computed(() => buildSliderValues({
+  available: props.available,
+  stackDepth: props.stackDepth,
+  hasAllIn: hasAllIn.value
+}))
+
+const presets = computed(() => computeNitroPresetsBb({ spot: props.spot, step: slider.value.step }))
+
+function select(bb: number | null) {
+  if (bb == null) return
+  emit('selectRaiseBb', bb)
+}
+
+const sliderIndex = computed({
+  get() {
+    if (props.selectedRaiseBb == null) return 0
+    const i = slider.value.values.findIndex(x => Math.abs(x - props.selectedRaiseBb!) < 1e-9)
+    return i >= 0 ? i : 0
+  },
+  set(i: number) {
+    const bb = slider.value.values[i]
+    if (bb != null) emit('selectRaiseBb', bb)
+  }
+})
+</script>
+
+<template>
+  <div
+    v-if="open"
+    class="nitro-panel"
+  >
+    <div class="nitro-panel__inner">
+      <button
+        class="nitro-panel__close"
+        @click="emit('close')"
+      >
+        ▾
+      </button>
+
+      <button
+        v-if="hasAllIn"
+        class="nitro-chip nitro-chip--big"
+        @click="emit('allin')"
+      >
+        ALL-IN
+      </button>
+
+      <button
+        class="nitro-chip"
+        @click="select(presets.potTo)"
+      >
+        <div class="nitro-chip__top">
+          {{ presets.potTo != null ? formatBbFr(presets.potTo) : '—' }} BB
+        </div>
+        <div class="nitro-chip__sub">
+          POT
+        </div>
+      </button>
+
+      <button
+        class="nitro-chip"
+        @click="select(presets.x3)"
+      >
+        <div class="nitro-chip__top">
+          {{ presets.x3 != null ? formatBbFr(presets.x3) : '—' }} BB
+        </div>
+        <div class="nitro-chip__sub">
+          x3
+        </div>
+      </button>
+
+      <button
+        class="nitro-chip"
+        @click="select(presets.x2_5)"
+      >
+        <div class="nitro-chip__top">
+          {{ presets.x2_5 != null ? formatBbFr(presets.x2_5) : '—' }} BB
+        </div>
+        <div class="nitro-chip__sub">
+          x2.5
+        </div>
+      </button>
+
+      <div
+        v-if="slider.values.length"
+        class="nitro-slider"
+      >
+        <button
+          class="nitro-slider__btn"
+          @click="sliderIndex = Math.min(sliderIndex + 1, slider.values.length - 1)"
+        >
+          +
+        </button>
+        <input
+          v-model.number="sliderIndex"
+          class="nitro-slider__range"
+          type="range"
+          :min="0"
+          :max="Math.max(0, slider.values.length - 1)"
+        >
+        <button
+          class="nitro-slider__btn"
+          @click="sliderIndex = Math.max(sliderIndex - 1, 0)"
+        >
+          −
+        </button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.nitro-panel{ position:absolute; right:12px; bottom: calc(92px + env(safe-area-inset-bottom)); width: 190px; z-index:30; }
+.nitro-panel__close{ width:100%; background:transparent; color: var(--nitro-btn-muted); border:0; font-size:18px; padding:4px 0 10px; }
+
+.nitro-chip{ width:100%; background: var(--nitro-card-bg); border:1px solid var(--nitro-card-border); color: var(--nitro-btn-text);
+  border-radius:12px; padding:10px; margin-bottom:8px; text-align:left; }
+.nitro-chip--big{ text-align:center; font-weight:700; padding:12px 10px; }
+.nitro-chip__top{ font-weight:800; font-size:16px; line-height:18px; }
+.nitro-chip__sub{ margin-top:2px; font-size:11px; color: var(--nitro-btn-muted); letter-spacing:.2px; }
+
+.nitro-slider{ margin-top:6px; display:grid; grid-template-columns:36px 1fr 36px; align-items:center; gap:8px; }
+.nitro-slider__btn{ height:44px; border-radius:10px; border:1px solid var(--nitro-card-border); background: var(--nitro-card-bg); color: var(--nitro-btn-text); font-size:20px; }
+.nitro-slider__range{ width:100%; }
+</style>
+
+
+
+/Users/utente/poker/gto-trainer/app/domain/poker/action-keys.ts
+
+export type ActionKey = 'FOLD' | 'CALL' | 'CHECK' | 'ALLIN' | `RAISE_${string}`
+
+export function isRaiseKey(k: string): k is `RAISE_${string}` {
+  return k.startsWith('RAISE_')
+}
+
+export function raiseToBbFromKey(k: `RAISE_${string}`): number {
+  const raw = k.slice('RAISE_'.length)
+  const v = Number(raw)
+  if (!Number.isFinite(v)) throw new Error(`Invalid raise key: ${k}`)
+  return v
+}
+
+export function raiseKeyFromBb(bb: number): `RAISE_${string}` {
+  // Canonique: 1 décimale max, pas de ".0"
+  const s = String(bb)
+  const key = s.endsWith('.0') ? s.slice(0, -2) : s
+  return `RAISE_${key}`
+}
+
+
+
+/Users/utente/poker/gto-trainer/app/domain/poker/hand-sprite.ts
+
+
+export type Suit = 'C' | 'H' | 'S' | 'D'
+export type Rank = 'A' | 'K' | 'Q' | 'J' | 'T' | '9' | '8' | '7' | '6' | '5' | '4' | '3' | '2'
+
+const SUITS: Suit[] = ['C', 'H', 'S', 'D']
+
+// ordre demandé par toi (colonne 1..13)
+const RANKS_WINA: Rank[] = ['T', '9', '8', '7', '6', '5', '4', '3', '2', 'A', 'K', 'Q', 'J']
+
+export function rankToWinaIndex(rank: Rank): number {
+  const i = RANKS_WINA.indexOf(rank)
+  return i >= 0 ? i : 0
+}
+
+// hash deterministe (SSR/CSR identical)
+export function hashString(s: string): number {
+  let h = 5381
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h) ^ s.charCodeAt(i)
+  return h >>> 0
+}
+
+export function parseHandCode(hand: string): { r1: Rank, r2: Rank, kind: 'pair' | 'suited' | 'offsuit' } | null {
+  const m = hand.trim().match(/^([2-9TJQKA])([2-9TJQKA])(s|o)?$/)
+  if (!m) return null
+  const r1 = m[1] as Rank
+  const r2 = m[2] as Rank
+  const so = (m[3] ?? '') as 's' | 'o' | ''
+
+  if (r1 === r2) return { r1, r2, kind: 'pair' }
+  if (so === 's') return { r1, r2, kind: 'suited' }
+  return { r1, r2, kind: 'offsuit' } // default si rien
+}
+
+/**
+ * Donne 2 suits deterministes à partir de situationId.
+ * - suited => même suit
+ * - offsuit => suits différents
+ * - pair => suits différents
+ */
+export function pickSuitsForHand(hand: string, situationId: string): [Suit, Suit] {
+  const parsed = parseHandCode(hand)
+  const h = hashString(`${situationId}:${hand}`)
+  const base = SUITS[h % 4]
+
+  if (!parsed) return [base, base]
+
+  if (parsed.kind === 'suited') return [base, base]
+
+  // 2e suit différent
+  const h2 = hashString(`${situationId}:${hand}:2`)
+  const offset = 1 + (h2 % 3) // 1..3
+  const second = SUITS[(SUITS.indexOf(base) + offset) % 4]
+  return [base, second]
+}
+
+
+
+/Users/utente/poker/gto-trainer/app/domain/poker/nitro-presets.ts
+
+import type { ActionKey } from './action-keys'
+import { isRaiseKey, raiseToBbFromKey } from './action-keys'
+
+export function detectStepBb(available: ActionKey[]): number {
+  // Si on voit une décimale .5 ou .1, on adapte
+  const raises = available.filter(isRaiseKey).map(raiseToBbFromKey)
+  if (!raises.length) return 0.5
+
+  const hasTenth = raises.some(x => Math.abs(x * 10 - Math.round(x * 10)) < 1e-9 && Math.abs(x * 2 - Math.round(x * 2)) > 1e-9)
+  if (hasTenth) return 0.1
+
+  const hasHalf = raises.some(x => Math.abs(x * 2 - Math.round(x * 2)) < 1e-9)
+  if (hasHalf) return 0.5
+
+  return 1
+}
+
+function parseSbOpenTo(spot: string): number | null {
+  const m = spot.match(/^SB_Open_R(\d+(?:\.\d+)?)$/)
+  if (!m) return null
+  const v = Number(m[1])
+  return Number.isFinite(v) ? v : null
+}
+
+export function computePotTotalBb(spot: string): number | null {
+  const openTo = parseSbOpenTo(spot)
+  if (openTo != null) return openTo + 1 // SB total openTo + BB 1
+  if (spot === 'SB_Open_Call') return 2
+  if (spot === 'SB_Open') return 1.5 // limp/complete -> 1 + 1
+  return null
+}
+
+export function computeBaseBetBb(spot: string): number | null {
+  const openTo = parseSbOpenTo(spot)
+  if (openTo != null) return openTo
+  if (spot === 'SB_Open_Call') return 1
+  return null
+}
+
+export function snapBb(bb: number, step: number): number {
+  return Math.round(bb / step) * step
+}
+
+export function computeNitroPresetsBb(params: {
+  spot: string
+  step: number
+}): { potTo: number | null, x3: number | null, x2_5: number | null } {
+  const potTotal = computePotTotalBb(params.spot)
+  const baseBet = computeBaseBetBb(params.spot)
+  if (potTotal == null || baseBet == null) {
+    return { potTo: null, x3: null, x2_5: null }
+  }
+
+  const potTo = snapBb(potTotal + baseBet, params.step)
+  const x3 = snapBb(baseBet * 3, params.step)
+  const x2_5 = snapBb(baseBet * 2.5, params.step)
+
+  return { potTo, x3, x2_5 }
+}
+
+
+
+/Users/utente/poker/gto-trainer/app/domain/poker/nitro-slider.ts
+
+
+import type { ActionKey } from './action-keys'
+import { isRaiseKey, raiseToBbFromKey, raiseKeyFromBb } from './action-keys'
+import { detectStepBb, snapBb } from './nitro-presets'
+
+export function minRaiseBb(available: ActionKey[]): number | null {
+  const raises = available.filter(isRaiseKey).map(raiseToBbFromKey)
+  if (!raises.length) return null
+  return Math.min(...raises)
+}
+
+export function maxRaiseBb(params: { stackDepth: number, hasAllIn: boolean }): number {
+  // simple: max = stackDepth (tapis en BB). Suffisant pour ton usage perso.
+  // (si tu veux être poker-rule exact plus tard, on raffine)
+  return params.hasAllIn ? params.stackDepth : params.stackDepth
+}
+
+export function buildSliderValues(params: {
+  available: ActionKey[]
+  stackDepth: number
+  hasAllIn: boolean
+}): { step: number, values: number[] } {
+  const step = detectStepBb(params.available)
+
+  const minR = minRaiseBb(params.available)
+  if (minR == null) return { step, values: [] }
+
+  const maxR = maxRaiseBb({ stackDepth: params.stackDepth, hasAllIn: params.hasAllIn })
+
+  const a = snapBb(minR, step)
+  const b = snapBb(maxR, step)
+
+  const out: number[] = []
+  for (let x = a; x <= b + 1e-9; x = Number((x + step).toFixed(4))) {
+    out.push(Number(x.toFixed(1)))
+  }
+  return { step, values: out }
+}
+
+export function toRaiseKeyIfPossible(bb: number): `RAISE_${string}` {
+  return raiseKeyFromBb(bb)
+}
+
+
+/Users/utente/poker/gto-trainer/app/domain/poker/spot-math.ts
+
+type Pos = 'SB' | 'BB'
+
+function parseSbOpenTo(spot: string): number | null {
+  // "SB_Open_R2" => 2 ; "SB_Open_R2.5" => 2.5
+  const m = spot.match(/^SB_Open_R(\d+(?:\.\d+)?)$/)
+  if (!m) return null
+  const v = Number(m[1])
+  return Number.isFinite(v) ? v : null
+}
+
+export function computeCallAmountBb(params: { spot: string, position: Pos }): number | null {
+  const { spot, position } = params
+
+  // V1 minimal (ton exemple)
+  const sbOpenTo = parseSbOpenTo(spot)
+  if (sbOpenTo != null) {
+    if (position === 'BB') {
+      // BB a déjà 1bb posté
+      const toCall = sbOpenTo - 1
+      return toCall >= 0 ? Number(toCall.toFixed(1)) : null
+    }
+    if (position === 'SB') {
+      // SB open lui-même : pas de CALL attendu en général
+      return null
+    }
+  }
+
+  // TODO: ajoute ici d'autres patterns si tu en as (limp, BB open, 3bet spots, etc.)
+  return null
+}
+
+
+
+/Users/utente/poker/gto-trainer/app/domain/poker/ui-model.ts
+
+import type { ActionKey } from './action-keys'
+import { isRaiseKey, raiseToBbFromKey } from './action-keys'
+import { computeCallAmountBb } from './spot-math'
+
+export type NitroUiAction
+  = | { kind: 'FOLD' }
+    | { kind: 'CALL', amountBb: number | null }
+    | { kind: 'CHECK' }
+    | { kind: 'RAISE', raiseKey: `RAISE_${number}`, toBb: number }
+    | { kind: 'ALLIN' }
+
+export function buildNitroUiActions(params: {
+  spot: string
+  position: 'SB' | 'BB'
+  available: ActionKey[]
+}): NitroUiAction[] {
+  const { spot, position, available } = params
+  const callAmount = computeCallAmountBb({ spot, position })
+
+  const out: NitroUiAction[] = []
+  for (const k of available) {
+    if (k === 'FOLD') out.push({ kind: 'FOLD' })
+    else if (k === 'CALL') out.push({ kind: 'CALL', amountBb: callAmount })
+    else if (k === 'CHECK') out.push({ kind: 'CHECK' })
+    else if (k === 'ALLIN') out.push({ kind: 'ALLIN' })
+    else if (isRaiseKey(k)) out.push({ kind: 'RAISE', raiseKey: k, toBb: raiseToBbFromKey(k) })
+  }
+  return out
+}
+
+export function defaultSelectedRaiseKey(available: ActionKey[]): `RAISE_${number}` | null {
+  const raises = available.filter(a => a.startsWith('RAISE_')) as `RAISE_${number}`[]
+  if (!raises.length) return null
+  // Winamax-like: default = plus petit raise disponible (souvent le plus standard)
+  const sorted = raises.slice().sort((a, b) => Number(a.slice(6)) - Number(b.slice(6)))
+  return sorted[0] ?? null
+}
+
+
+/Users/utente/poker/gto-trainer/app/domain/training/validate-nitro.ts
+
+import type { ActionKey } from '../poker/action-keys'
+
+export type UserAnswer
+  = | { type: 'FOLD' }
+    | { type: 'CALL' }
+    | { type: 'CHECK' }
+    | { type: 'ALLIN' }
+    | { type: 'RAISE', key: `RAISE_${string}` }
+
+export function isCorrectStrict(params: {
+  user: UserAnswer
+  dominantAction: ActionKey
+}): boolean {
+  const { user, dominantAction } = params
+
+  if (dominantAction === 'FOLD') return user.type === 'FOLD'
+  if (dominantAction === 'CALL') return user.type === 'CALL'
+  if (dominantAction === 'CHECK') return user.type === 'CHECK'
+  if (dominantAction === 'ALLIN') return user.type === 'ALLIN'
+
+  if (dominantAction.startsWith('RAISE_')) {
+    return user.type === 'RAISE' && user.key === dominantAction
+  }
+
+  return false
+}

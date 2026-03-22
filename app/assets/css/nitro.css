@@ -1,0 +1,21 @@
+:root{
+    --nitro-bar-bg: rgba(10,10,12,.78);
+    --nitro-panel-bg: rgba(20,20,24,.85);
+  
+    --nitro-btn-text: #fff;
+    --nitro-btn-muted: rgba(255,255,255,.8);
+  
+    /* à personnaliser (pipette) */
+    --nitro-fold-bg: #b71c1c;
+    --nitro-main-bg: #c62828;
+    --nitro-raise-bg: #c62828;
+  
+    --nitro-card-bg: rgba(35,35,40,.92);
+    --nitro-card-border: rgba(255,255,255,.10);
+  
+    --nitro-shadow: 0 8px 24px rgba(0,0,0,.45);
+  }
+  
+  .nitro-safe-bottom{
+    padding-bottom: env(safe-area-inset-bottom);
+  }
